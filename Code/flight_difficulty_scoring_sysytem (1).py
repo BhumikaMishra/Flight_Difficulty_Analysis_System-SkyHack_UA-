@@ -12,10 +12,10 @@ import numpy as np
 from sklearn.preprocessing import MinMaxScaler
 from sklearn.model_selection import train_test_split
 import xgboost as xgb
-from google.colab import drive # Utility to connect to Google Drive
+from google.colab import drive
 import os
 
-# Defining unique key for a flight
+# unique key for a flight
 flight_key = ['company_id', 'flight_number', 'scheduled_departure_date_local']
 
 # Date Standardization Helper Function
@@ -83,7 +83,6 @@ bag_counts.rename(columns={
 print("Aggregating SSR data...")
 pnr_to_flight_map = pnr_flight_df[flight_key + ['record_locator']].drop_duplicates()
 
-# Merging both record_locator and flight_number for a more accurate link
 remarks_with_flight_info = pd.merge(
     pnr_remark_df,
     pnr_to_flight_map,
@@ -151,7 +150,7 @@ print("\n--- Phase 3: Feature Engineering & Target Definition ---")
 # Step 3.1: Creating the Target Variable (Y) - Historical Difficulty Score
 print("Creating the target variable (Y)...")
 
-# Calculate ground time overrun
+# ground time overrun
 master_df['ground_time_overrun'] = (
     master_df['actual_ground_time_minutes'] - master_df['scheduled_ground_time_minutes']
 ).clip(lower=0).fillna(0)
@@ -190,10 +189,9 @@ master_df['transfer_bag_ratio'].fillna(0, inplace=True)
 # Merge with airports_df to check for international status
 airports_df.rename(columns={'airport_iata_code': 'scheduled_arrival_station_code'}, inplace=True)
 master_df = pd.merge(master_df, airports_df, on='scheduled_arrival_station_code', how='left')
-# Treat any non-US destination as international
 master_df['is_international'] = (master_df['iso_country_code'] != 'US').astype(int).fillna(0)
 
-# Convert categorical features into numbers (One-Hot Encoding)
+# One-Hot Encoding
 master_df = pd.get_dummies(master_df, columns=['fleet_type', 'carrier'], drop_first=True)
 
 print("\n--- Phase 4: Model Development and Training ---")
@@ -244,9 +242,6 @@ master_df['daily_rank'] = master_df.groupby('scheduled_departure_date_local')['p
 # Step 5.2: Classifying Flights
 print("Classifying flights...")
 
-# Step 5.2: Classifying Flights
-print("Classifying flights...")
-
 # Calculating the rank at the 20th and 70th percentile daily
 df_ranked = master_df[['scheduled_departure_date_local', 'daily_rank']].copy()
 df_ranked['rank_q1'] = df_ranked.groupby('scheduled_departure_date_local')['daily_rank'].transform(lambda x: x.quantile(0.20, interpolation='lower'))
@@ -276,13 +271,11 @@ print(
 # Step 5.5: Generating Final Deliverables (CSV)
 print("\nGenerating the final submission CSV...")
 
-# Columns required for the output file
 output_columns = [
     'company_id', 'flight_number', 'scheduled_departure_date_local',
     'predicted_difficulty_score', 'daily_rank', 'difficulty_class'
 ]
 
-# Add the core predictive features used
 output_columns.extend([
     'total_seats', 'total_pax', 'origin_bags', 'transfer_bags', 'ssr_count',
     'ground_time_pressure', 'transfer_bag_ratio', 'load_factor', 'is_international'
@@ -290,7 +283,6 @@ output_columns.extend([
 
 # Create the CSV file
 submission_df = master_df[[col for col in output_columns if col in master_df.columns]]
-# Save the submission file to the base_path location on Google Drive
 submission_df.to_csv(os.path.join(base_path, 'test_BhumikaMishra.csv'), index=False)
 
 print("\n------------------------------------------------------------------")
