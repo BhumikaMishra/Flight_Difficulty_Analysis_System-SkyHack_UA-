@@ -8,283 +8,297 @@ Original file is located at
 """
 
 import pandas as pd
+import io
 import numpy as np
-from sklearn.preprocessing import MinMaxScaler
-from sklearn.model_selection import train_test_split
-import xgboost as xgb
-from google.colab import drive
 import os
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.ensemble import RandomForestRegressor
+import matplotlib.pyplot as plt
+import seaborn as sns
 
-# unique key for a flight
-flight_key = ['company_id', 'flight_number', 'scheduled_departure_date_local']
+sns.set_style("whitegrid")
+plt.rcParams['figure.figsize'] = (10, 6)
 
-# Date Standardization Helper Function
-def standardize_date_column(df, date_col):
-    """Converts a date column to a consistent 'YYYY-MM-DD' string format for robust merging."""
-    df[date_col] = pd.to_datetime(df[date_col], errors='coerce')
+#  Phase 1:Data Preparation
+print("--- Phase 1: Setup and Data Preparation ---")
+
+#  Helper Function for Date Standardization
+def standardize_date_column(df, date_col, format=None):
+    """Converts a date column to a consistent 'YYYY-MM-DD' string format."""
+    # Attempt to parse the column as datetime
+    df[date_col] = pd.to_datetime(df[date_col], format=format, errors='coerce')
+    # Format the datetime object to the standardized date string
     df[date_col] = df[date_col].dt.strftime('%Y-%m-%d')
     return df
 
+from google.colab import drive
 drive.mount('/content/drive')
 
 base_path = '/content/drive/MyDrive/SkyHack'
 print(f"Using base path: {base_path}")
-
-# Step 1.2: Loading the Data
-print("--- Phase 1: Data Preparation ---")
-print("Loading all data files...")
 
 flight_df = pd.read_csv(os.path.join(base_path, 'Flight Level Data.csv'))
 pnr_flight_df = pd.read_csv(os.path.join(base_path, 'PNR+Flight+Level+Data.csv'))
 bag_df = pd.read_csv(os.path.join(base_path, 'Bag+Level+Data.csv'))
 pnr_remark_df = pd.read_csv(os.path.join(base_path, 'PNR Remark Level Data.csv'))
 airports_df = pd.read_csv(os.path.join(base_path, 'Airports Data.csv'))
+print("All 5 data files have been successfully loaded via os.path.join.")
 
-#date standardization
+# Standardize date columns
 flight_df = standardize_date_column(flight_df, 'scheduled_departure_date_local')
 pnr_flight_df = standardize_date_column(pnr_flight_df, 'scheduled_departure_date_local')
 bag_df = standardize_date_column(bag_df, 'scheduled_departure_date_local')
 
-# Step 1.3.1: Aggregate Passenger Data
-print("Aggregating passenger data...")
-# Convert 'Y'/'N' to 1/0
+# Step 1.3: Aggregating Data to the Flight Level
+print("\nStep 1.3: Aggregating data to the flight level...")
+flight_key = ['company_id', 'flight_number', 'scheduled_departure_date_local']
+
+# 1.3.1: Aggregate Passenger Data
+# Convert indicators to numeric 0/1
 pnr_flight_df['is_child'] = pnr_flight_df['is_child'].apply(lambda x: 1 if x == 'Y' else 0)
 pnr_flight_df['is_stroller_user'] = pnr_flight_df['is_stroller_user'].apply(lambda x: 1 if x == 'Y' else 0)
 
-#total_pax
+# Correctly Aggregate Total Pax (Prevent Overcounting)
 pnr_unique_pax_size = pnr_flight_df.groupby(
     flight_key + ['record_locator']
 )['total_pax'].max().reset_index(name='unique_pnr_pax')
 total_pax_agg = pnr_unique_pax_size.groupby(flight_key)['unique_pnr_pax'].sum().reset_index(name='total_pax')
 
-# Aggregate other passenger counts (Correctly using 'basic_economy_ind')
+# Aggregate other passenger counts
 pnr_agg_others = pnr_flight_df.groupby(flight_key).agg(
     lap_child_count=('lap_child_count', 'sum'),
     child_passenger_count=('is_child', 'sum'),
-    basic_economy_pax=('basic_economy_ind', 'sum'),
+    basic_economy_pax=('basic_economy_ind', 'sum'), # Using correct source column name
     stroller_user_count=('is_stroller_user', 'sum')
 ).reset_index()
+
 pnr_agg = pd.merge(total_pax_agg, pnr_agg_others, on=flight_key, how='outer')
 
-#step 1.3.2: Aggregate Baggage Data
-print("Aggregating baggage data...")
+# 1.3.2: Aggregate Baggage Data
 bag_counts = bag_df.groupby(flight_key + ['bag_type']).size().unstack(fill_value=0).reset_index()
+bag_counts.rename(columns={'Origin': 'origin_bags', 'Transfer': 'transfer_bags', 'Hot transfer': 'hot_transfer_bags'}, inplace=True)
+for col in ['origin_bags', 'transfer_bags', 'hot_transfer_bags']:
+    if col not in bag_counts.columns: bag_counts[col] = 0
 
-if 'Hot transfer' not in bag_counts.columns:
-    bag_counts['Hot transfer'] = 0
-
-bag_counts.rename(columns={
-    'Origin': 'origin_bags',
-    'Transfer': 'transfer_bags',
-    'Hot transfer': 'hot_transfer_bags'
-}, inplace=True)
-
-# Step1.3.3: Aggregate Special Service Request (SSR) Data
-print("Aggregating SSR data...")
+# 1.3.3: Aggregate SSR Data
 pnr_to_flight_map = pnr_flight_df[flight_key + ['record_locator']].drop_duplicates()
-
-remarks_with_flight_info = pd.merge(
-    pnr_remark_df,
-    pnr_to_flight_map,
-    on=['record_locator', 'flight_number'],
-    how='inner'
-)
+remarks_with_flight_info = pd.merge(pnr_remark_df, pnr_to_flight_map, on=['record_locator', 'flight_number'], how='inner')
 ssr_agg = remarks_with_flight_info.groupby(flight_key).size().reset_index(name='ssr_count')
 
-# Step 1.4: Merging into a Master DataFrame
-print("Merging all data into a master table...")
-master_df = flight_df.copy()
-master_df = pd.merge(master_df, pnr_agg, on=flight_key, how='left')
+# Step 1.4 & 1.5: Merging and Cleaning
+print("\nStep 1.4 & 1.5: Merging and cleaning data...")
+master_df = pd.merge(flight_df, pnr_agg, on=flight_key, how='left')
 master_df = pd.merge(master_df, bag_counts, on=flight_key, how='left')
 master_df = pd.merge(master_df, ssr_agg, on=flight_key, how='left')
-
-# Step 1.5: Final Cleaning
-print("Cleaning the final master table...")
-count_columns = [
-    'total_pax', 'lap_child_count', 'child_passenger_count', 'basic_economy_pax',
-    'stroller_user_count', 'origin_bags', 'transfer_bags', 'hot_transfer_bags', 'ssr_count'
-]
+count_columns = ['total_pax', 'lap_child_count', 'child_passenger_count', 'basic_economy_pax','stroller_user_count', 'origin_bags', 'transfer_bags', 'hot_transfer_bags', 'ssr_count']
 for col in count_columns:
-    if col in master_df.columns:
-        master_df[col].fillna(0, inplace=True)
-
+    if col in master_df.columns: master_df[col].fillna(0, inplace=True)
 print("--- Phase 1: Data Preparation Complete! ---")
-print(f"Master DataFrame size: {master_df.shape}")
 
-print("\n--- Phase 2: Exploratory Data Analysis (EDA) ---")
+# Phase 2: Feature Engineering & Target Definition
+print("\n--- Phase 2: Feature Engineering & Target Definition ---")
 
-# Calculating Departure Delay
+# --- Phase 2: Feature Engineering & Target Definition ---
+print("\n--- Phase 2: Feature Engineering & Target Definition ---")
+# Step 2.1: Creating the Target Variable (Y)
+print("\nStep 2.1: Creating the target variable (Y)...")
 master_df['scheduled_departure_datetime_local'] = pd.to_datetime(master_df['scheduled_departure_datetime_local'])
 master_df['actual_departure_datetime_local'] = pd.to_datetime(master_df['actual_departure_datetime_local'])
-master_df['departure_delay'] = (
-    master_df['actual_departure_datetime_local'] - master_df['scheduled_departure_datetime_local']
-).dt.total_seconds() / 60
-
-# 1. Average delay and percentage of delayed flights
-avg_delay = master_df['departure_delay'].mean()
-pct_delayed = (master_df['departure_delay'] > 0).mean() * 100
-print(f"1. Average Delay: {avg_delay:.2f} mins, Pct Delayed: {pct_delayed:.2f}%")
-
-# 2. Flights with scheduled ground time <= minimum turn time
-tight_turn_flights = master_df[master_df['scheduled_ground_time_minutes'] <= master_df['minimum_turn_minutes']].shape[0]
-print(f"2. Flights with tight turnarounds: {tight_turn_flights}")
-
-# 3. Average ratio of transfer bags vs. checked bags
-master_df['transfer_to_checked_ratio'] = master_df['transfer_bags'] / master_df['origin_bags'].replace(0, np.nan)
-avg_bag_ratio = master_df['transfer_to_checked_ratio'].mean()
-print(f"3. Average Transfer-to-Checked Bag Ratio: {avg_bag_ratio:.2f}")
-
-# 4. Do higher passenger loads correlate with difficulty?
-master_df['load_factor'] = master_df['total_pax'] / master_df['total_seats']
-print("4. Delay by Load Factor:")
-print(master_df.groupby(pd.cut(master_df['load_factor'], bins=[0, 0.7, 0.9, np.inf]))['departure_delay'].mean())
-
-# 5. Are high SSR flights also high-delay after controlling for load?
-ssr_threshold = master_df['ssr_count'].quantile(0.75)
-master_df['is_high_ssr'] = master_df['ssr_count'] >= ssr_threshold
-print("5. Delay by Load Factor and SSR status:")
-print(master_df.groupby([pd.cut(master_df['load_factor'], bins=[0, 0.7, 0.9, np.inf]), 'is_high_ssr'])['departure_delay'].mean())
-
-print("\n--- Phase 3: Feature Engineering & Target Definition ---")
-
-# Step 3.1: Creating the Target Variable (Y) - Historical Difficulty Score
-print("Creating the target variable (Y)...")
-
-# ground time overrun
-master_df['ground_time_overrun'] = (
-    master_df['actual_ground_time_minutes'] - master_df['scheduled_ground_time_minutes']
-).clip(lower=0).fillna(0)
-
-# Normalize the components (0 to 1) and combine for Op Failure Score
-# Use a new scaler instance for each feature set
+master_df['departure_delay'] = (master_df['actual_departure_datetime_local'] - master_df['scheduled_departure_datetime_local']).dt.total_seconds() / 60
+master_df['ground_time_overrun'] = (master_df['actual_ground_time_minutes'] - master_df['scheduled_ground_time_minutes']).clip(lower=0).fillna(0)
+master_df['departure_delay'] = master_df['departure_delay'].fillna(0)
 scaler = MinMaxScaler()
-master_df['op_failure_score'] = scaler.fit_transform(
-    master_df[['departure_delay', 'ground_time_overrun']]
-).mean(axis=1)
+master_df['op_failure_score'] = scaler.fit_transform(master_df[['departure_delay', 'ground_time_overrun']]).mean(axis=1)
+# Service Pressure Score: Normalized SSR count
+master_df['service_pressure_score'] = scaler.fit_transform(master_df[['ssr_count']]).mean(axis=1)
+# Historical Difficulty Score (Target Y)
+master_df['historical_difficulty_score'] = 0.5 * master_df['op_failure_score'] + 0.5 * master_df['service_pressure_score']
 
-master_df['service_pressure_score'] = scaler.fit_transform(
-    master_df[['ssr_count']]
-).mean(axis=1)
+# Step 2.2: Creating the Predictive Features (X)
+print("\nStep 2.2: Engineering predictive features (X)...")
 
-# Combine them with a 50/50 weight for the final target
-master_df['historical_difficulty_score'] = (
-    0.5 * master_df['op_failure_score'] + 0.5 * master_df['service_pressure_score']
-)
+airports_temp_df = pd.read_csv(os.path.join(base_path, 'Airports Data.csv'))
+airports_temp_df = airports_temp_df.rename(columns={'airport_iata_code': 'scheduled_arrival_station_code'})
 
-# Step 3.2: Creating the Predictive Features (X)
-print("Engineering predictive features (X)...")
 
-# Ground Time Pressure (Lower is less buffer, thus higher pressure)
-master_df['ground_time_pressure'] = (
-    master_df['scheduled_ground_time_minutes'] - master_df['minimum_turn_minutes']
-)
-
-# Baggage Complexity
+# Ground Time Pressure: Negative values mean insufficient scheduled buffer
+master_df['ground_time_pressure'] = master_df['scheduled_ground_time_minutes'] - master_df['minimum_turn_minutes']
 master_df['total_bags'] = master_df['origin_bags'] + master_df['transfer_bags'] + master_df['hot_transfer_bags']
-master_df['transfer_bag_ratio'] = (
-    master_df['transfer_bags'] + master_df['hot_transfer_bags']
-) / master_df['total_bags'].replace(0, np.nan)
+master_df['transfer_bag_ratio'] = (master_df['transfer_bags'] + master_df['hot_transfer_bags']) / master_df['total_bags'].replace(0, np.nan)
 master_df['transfer_bag_ratio'].fillna(0, inplace=True)
+master_df['load_factor'] = master_df['total_pax'] / master_df['total_seats'].replace(0, np.nan)
+master_df['load_factor'].fillna(0, inplace=True)
 
-# Merge with airports_df to check for international status
-airports_df.rename(columns={'airport_iata_code': 'scheduled_arrival_station_code'}, inplace=True)
-master_df = pd.merge(master_df, airports_df, on='scheduled_arrival_station_code', how='left')
+master_df = pd.merge(master_df, airports_temp_df, on='scheduled_arrival_station_code', how='left')
+
 master_df['is_international'] = (master_df['iso_country_code'] != 'US').astype(int).fillna(0)
 
-# One-Hot Encoding
-master_df = pd.get_dummies(master_df, columns=['fleet_type', 'carrier'], drop_first=True)
+# Save original column names for Visualization 4 before one-hot encoding
+master_df['original_carrier'] = master_df['carrier']
+master_df['original_fleet_type'] = master_df['fleet_type']
 
-print("\n--- Phase 4: Model Development and Training ---")
+master_df = pd.get_dummies(master_df, columns=['fleet_type', 'carrier'], drop_first=True) # carrier is one-hot encoded here
 
-# Step 4.1: Preparing Data for the Model
-print("Preparing data for the model...")
+# --- VISUALIZATION 1: Operational Feature Scatter Plot (Delay vs. Ground Time Pressure) ---
+print("\n--- Generating Visualization 1: Delay vs. Ground Time Pressure ---")
+plt.figure(figsize=(10, 5))
+df_viz = master_df[(master_df['departure_delay'] < 300) & (master_df['ground_time_pressure'] < 500)].copy()
+sns.scatterplot(
+    x=df_viz['ground_time_pressure'],
+    y=df_viz['departure_delay'],
+    alpha=0.5,
+    s=10,
+    color='#1f77b4'
+)
+plt.title('Departure Delay vs. Scheduled Ground Time Buffer')
+plt.xlabel('Ground Time Pressure (Scheduled Min - Minimum Turn Min)')
+plt.ylabel('Departure Delay (Minutes)')
+plt.axvline(0, color='red', linestyle='--', linewidth=1, label='Zero Buffer (High Risk)')
+plt.legend()
+plt.show()
 
-# Defining the target variable
-Y = master_df['historical_difficulty_score']
-
-# Defining the feature set (only including columns known before departure)
-feature_columns = [
-    'ground_time_pressure', 'total_bags', 'transfer_bag_ratio', 'load_factor',
-    'is_international', 'child_passenger_count', 'stroller_user_count',
-    'lap_child_count', 'basic_economy_pax', 'total_seats', 'scheduled_ground_time_minutes'
-]
-
-# Adding the one-hot encoded columns
+# --- Step 2.3: Define Feature Set (X) for Model/Visualization ---
+print("\nStep 2.3: Defining Final Feature Set (X)...")
+Y = master_df['historical_difficulty_score'].fillna(0)
+feature_columns = ['ground_time_pressure', 'total_bags', 'transfer_bag_ratio', 'load_factor','is_international', 'child_passenger_count', 'stroller_user_count','lap_child_count', 'basic_economy_pax']
 feature_columns.extend([col for col in master_df.columns if 'fleet_type_' in col or 'carrier_' in col])
-
 X = master_df[feature_columns].fillna(0)
 
-# Split data into training and testing sets
-X_train, X_test, Y_train, Y_test = train_test_split(X, Y, test_size=0.2, random_state=42)
-print(f"Training data size: {X_train.shape}")
+# --- VISUALIZATION 2: Correlation with Target Variable ---
+print("\n--- Generating Visualization 2: Feature Correlation with Difficulty Score ---")
+corr_cols = feature_columns + ['historical_difficulty_score']
+corr_df = master_df[corr_cols].copy().fillna(0)
 
-# Step 4.2: Training the Model
-print("Training the XGBoost model...")
-model = xgb.XGBRegressor(
-    objective='reg:squarederror',
-    n_estimators=100,
-    learning_rate=0.1,
-    random_state=42
-)
+# Calculate correlation with the target and remove the self-correlation
+target_corr = corr_df.corr()['historical_difficulty_score'].drop('historical_difficulty_score').sort_values(ascending=False)
+
+plt.figure(figsize=(10, 8))
+sns.barplot(x=target_corr.values, y=target_corr.index, palette='coolwarm')
+plt.title('Feature Correlation with Historical Difficulty Score (Target)')
+plt.xlabel('Correlation Coefficient')
+plt.show()
+
+print("--- Phase 2: Feature Engineering Complete! ---")
+
+# --- Phase 3: Model Development and Training ---
+print("\n--- Phase 3: Model Development and Training ---")
+# Step 3.1: Preparing Data for the Model (Splitting X and Y)
+print("\nStep 3.1: Preparing data for the model...")
+# X and Y are already defined in Step 2.3
+X_train, X_test, Y_train, Y_test = train_test_split(X, Y, test_size=0.2, random_state=42)
+
+# Step 3.2: Training the Model (Using RandomForest)
+print("\nStep 3.2: Training the RandomForestRegressor model...")
+model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
 model.fit(X_train, Y_train)
 print("Model training complete!")
 
-print("\n--- Phase 5: Post-Analysis and Insights ---")
-
-# Step 5.1: Scoring and Ranking Flights
-print("Scoring all flights with the trained model...")
+# --- Phase 4: Post-Analysis and Insights ---
+print("\n--- Phase 4: Post-Analysis and Insights ---")
+# Step 4.1: Scoring and Ranking Flights
+print("\nStep 4.1: Scoring and ranking all flights...")
 master_df['predicted_difficulty_score'] = model.predict(X)
-# Rank flights within each day
-master_df['daily_rank'] = master_df.groupby('scheduled_departure_date_local')['predicted_difficulty_score'].rank(
-    method='min', ascending=False
+master_df['daily_rank'] = master_df.groupby('scheduled_departure_date_local')['predicted_difficulty_score'].rank(method='min', ascending=False)
+
+# Step 4.2: Classifying Flights
+print("\nStep 4.2: Classifying flights into Easy, Medium, Difficult (20%/50%/30% distribution)...")
+daily_counts = master_df.groupby('scheduled_departure_date_local')['daily_rank'].transform('max')
+def classify_flight(row):
+    # Ensure denominator is greater than zero
+    max_rank = daily_counts.loc[row.name]
+    if max_rank > 0:
+        # Calculate rank percentile (1.0 is the easiest flight)
+        rank_percentile = row['daily_rank'] / max_rank
+        # Top 20% are Difficult, Next 50% are Medium (20% to 70%), Remaining 30% are Easy
+        if rank_percentile <= 0.2: return 'Difficult'
+        elif rank_percentile <= 0.7: return 'Medium'
+        else: return 'Easy'
+    return 'Easy'
+
+master_df['difficulty_class'] = master_df.apply(classify_flight, axis=1)
+
+# --- VISUALIZATION 3: Difficulty Class Distribution (Pie Chart) ---
+print("\n--- Generating Visualization 3: Predicted Difficulty Class Distribution ---")
+colors = {'Difficult': '#E74C3C', 'Medium': '#F39C12', 'Easy': '#2ECC71'}
+class_counts = master_df['difficulty_class'].value_counts()
+
+plt.figure(figsize=(7, 7))
+plt.pie(
+    class_counts,
+    labels=class_counts.index,
+    autopct='%1.1f%%',
+    colors=[colors[label] for label in class_counts.index],
+    startangle=90,
+    wedgeprops={'edgecolor': 'black', 'linewidth': 0.5}
 )
+plt.title('Distribution of Predicted Flight Difficulty Classes')
+plt.ylabel('')
+plt.show()
 
-# Step 5.2: Classifying Flights
-print("Classifying flights...")
+# --- VISUALIZATION 4: Difficulty Score by Carrier Type (Box Plot) ---
+print("\n--- Generating Visualization 4: Difficulty Score by Carrier Type ---")
+plt.figure(figsize=(8, 6))
+df_viz_carrier = master_df[['predicted_difficulty_score', 'original_carrier']].copy()
+sns.boxplot(x='original_carrier', y='predicted_difficulty_score', data=df_viz_carrier, palette=['#1f77b4', '#ff7f0e'])
+plt.title('Predicted Difficulty Score Distribution by Carrier Type')
+plt.xlabel('Carrier Type')
+plt.ylabel('Predicted Difficulty Score')
+plt.show()
 
-# Calculating the rank at the 20th and 70th percentile daily
-df_ranked = master_df[['scheduled_departure_date_local', 'daily_rank']].copy()
-df_ranked['rank_q1'] = df_ranked.groupby('scheduled_departure_date_local')['daily_rank'].transform(lambda x: x.quantile(0.20, interpolation='lower'))
-df_ranked['rank_q2'] = df_ranked.groupby('scheduled_departure_date_local')['daily_rank'].transform(lambda x: x.quantile(0.70, interpolation='lower'))
+# --- VISUALIZATION 5: Load Factor vs. Predicted Difficulty Score (Scatter Plot) ---
+print("\n--- Generating Visualization 5: Load Factor vs. Predicted Difficulty Score ---")
+plt.figure(figsize=(10, 6))
+sns.scatterplot(
+    x=master_df['load_factor'],
+    y=master_df['predicted_difficulty_score'],
+    hue=master_df['difficulty_class'],
+    palette=colors,
+    alpha=0.6,
+    s=20
+)
+plt.title('Load Factor vs. Predicted Difficulty Score')
+plt.xlabel('Load Factor (Total Pax / Total Seats)')
+plt.ylabel('Predicted Difficulty Score')
+plt.legend(title='Difficulty Class')
+plt.show()
 
-# Apply classification based on the daily rank boundaries
-conditions = [
-    master_df['daily_rank'] <= df_ranked['rank_q1'],
-    master_df['daily_rank'] <= df_ranked['rank_q2']
-]
-choices = ['Difficult', 'Medium']
-master_df['difficulty_class'] = np.select(conditions, choices, default='Easy')
+# --- VISUALIZATION 6: Average Difficulty Score by Top Destination (Bar Plot) ---
+print("\n--- Generating Visualization 6: Average Difficulty Score by Top Destination ---")
+# Identify the top 10 most frequent destinations for analysis
+top_destinations = master_df['scheduled_arrival_station_code'].value_counts().nlargest(10).index
+df_top_dest = master_df[master_df['scheduled_arrival_station_code'].isin(top_destinations)]
 
-# Step 5.3: Identifying Difficulty Drivers
-print("Identifying top difficulty drivers (Feature Importance):")
+avg_score_by_dest = df_top_dest.groupby('scheduled_arrival_station_code')['predicted_difficulty_score'].mean().sort_values(ascending=False)
+
+plt.figure(figsize=(12, 6))
+sns.barplot(x=avg_score_by_dest.index, y=avg_score_by_dest.values, palette='viridis')
+plt.title('Average Predicted Difficulty Score for Top 10 Destinations')
+plt.xlabel('Destination Airport IATA Code')
+plt.ylabel('Average Predicted Difficulty Score')
+plt.xticks(rotation=45, ha='right')
+plt.tight_layout()
+plt.show()
+
+# Step 4.3: Identifying Difficulty Drivers
+print("\nStep 4.3: Identifying Top 5 Difficulty Drivers (Feature Importance)...")
 feature_importance = pd.DataFrame({'feature': X.columns, 'importance': model.feature_importances_})
-print(feature_importance.sort_values(by='importance', ascending=False).head(10).to_string(index=False))
+print(feature_importance.sort_values(by='importance', ascending=False).head(5))
 
-# Step 5.4: Summarizing Difficult Destinations
-print("\nTop 5 most difficult destinations (by average predicted score):")
-print(
-    master_df.groupby('scheduled_arrival_station_code')['predicted_difficulty_score']
-    .mean()
-    .nlargest(5)
-)
+# Step 4.4: Summarizing Difficult Destinations
+print("\nStep 4.4: Top 5 Most Difficult Destinations (by average predicted score)...")
+# Print the top 5 (which is visually represented in VIZ 6)
+print(master_df.groupby('scheduled_arrival_station_code')['predicted_difficulty_score'].mean().nlargest(5))
 
-# Step 5.5: Generating Final Deliverables (CSV)
-print("\nGenerating the final submission CSV...")
-
-output_columns = [
-    'company_id', 'flight_number', 'scheduled_departure_date_local',
-    'predicted_difficulty_score', 'daily_rank', 'difficulty_class'
-]
-
-output_columns.extend([
-    'total_seats', 'total_pax', 'origin_bags', 'transfer_bags', 'ssr_count',
-    'ground_time_pressure', 'transfer_bag_ratio', 'load_factor', 'is_international'
-])
-
-# Create the CSV file
+# Step 4.5: Generating Final Deliverables
+print("\nStep 4.5: Generating the final submission DataFrame...")
+output_columns = ['company_id', 'flight_number', 'scheduled_departure_date_local', 'predicted_difficulty_score', 'daily_rank', 'difficulty_class']
+output_columns.extend(feature_columns)
+# Filter columns to ensure only existing ones are selected
 submission_df = master_df[[col for col in output_columns if col in master_df.columns]]
-submission_df.to_csv(os.path.join(base_path, 'test_BhumikaMishra.csv'), index=False)
+submission_df.to_csv(os.path.join(base_path, 'test_OMNIX.csv'), index=False)
 
-print("\n------------------------------------------------------------------")
-print("✅ Submission file 'test_yourname.csv' has been created successfully!")
-
+print("Final 'submission_df' DataFrame is ready and SAVED to Drive as 'test_YourName.csv'.")
+print("\n--- Project Complete! ---")
+print("\nFirst 5 rows of the final submission data:")
+print(submission_df.head())
